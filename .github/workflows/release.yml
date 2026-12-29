@@ -1,0 +1,76 @@
+# ينشر ملف التنزيل باسم github-actions.
+# المصدر: صفحة (أو مسودة) موجودة للوسم نفسه. ينسخها بالعنوان والنص والملف، ويطابق البصمة، ثم يستبدلها.
+# إن انقطع في الوسط: أعد تشغيله بالوسوم نفسها فيكمل.
+name: release
+run-name: release
+on:
+  workflow_dispatch:
+    inputs:
+      tags:
+        description: 'tags, separated by spaces'
+        required: true
+permissions:
+  contents: write
+concurrency:
+  group: release
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAGS: ${{ inputs.tags }}
+          R: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          BOT='github-actions[bot]'
+          MONTHS=('' 'كانون الثاني' 'شباط' 'آذار' 'نيسان' 'أيار' 'حزيران' 'تموز' 'آب' 'أيلول' 'تشرين الأول' 'تشرين الثاني' 'كانون الأول')
+          list() { gh api --paginate "repos/$R/releases?per_page=100" | jq -s 'add // []'; }
+          publish() { # id tag
+            local top; top=$(list | jq -r '.[].tag_name' | sort -V | tail -1)
+            gh api -X PATCH "repos/$R/releases/$1" -F draft=false -f make_latest="$([ "$top" = "$2" ] && echo true || echo false)" --jq '"published \(.tag_name) by \(.author.login)"'
+          }
+          read -ra WANT <<< "$TAGS"
+          for T in "${WANT[@]}"; do
+            [[ "$T" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-test)?$ ]] || { echo "bad tag: $T"; exit 1; }
+            all=$(list)
+            old=$(jq -c --arg t "$T" --arg b "$BOT" '[.[]|select(.tag_name==$t and .author.login!=$b)]' <<< "$all")
+            new=$(jq -c --arg t "$T" --arg b "$BOT" '[.[]|select(.tag_name==$t and .author.login==$b)]' <<< "$all")
+            if [ "$(jq length <<< "$old")" = 0 ]; then
+              [ "$(jq length <<< "$new")" = 1 ] || { echo "no single source for $T"; exit 1; }
+              if [ "$(jq '.[0].draft' <<< "$new")" = true ]; then publish "$(jq '.[0].id' <<< "$new")" "$T"; else echo "already done: $T"; fi
+              continue
+            fi
+            [ "$(jq length <<< "$old")" = 1 ] || { echo "more than one source for $T"; exit 1; }
+            [ "$(jq '[.[]|select(.draft|not)]|length' <<< "$new")" = 0 ] || { echo "already published by the workflow: $T"; exit 1; }
+            # بقايا محاولة منقطعة: مسودة ناقصة، والأصل ما زال موجوداً
+            for id in $(jq '.[].id' <<< "$new"); do gh api -X DELETE "repos/$R/releases/$id"; done
+
+            o=$(jq -c '.[0]' <<< "$old")
+            [ "$(jq '.assets|length' <<< "$o")" = 1 ] || { echo "expected one file: $T"; exit 1; }
+            name=$(jq -r '.assets[0].name' <<< "$o"); want=$(jq -r '.assets[0].digest' <<< "$o")
+            [[ "$name" =~ ^[A-Za-z0-9._-]+$ && "$want" == sha256:* ]] || { echo "bad file: $T"; exit 1; }
+            gh api -H 'Accept: application/octet-stream' "repos/$R/releases/assets/$(jq '.assets[0].id' <<< "$o")" > file.zip
+            [ "sha256:$(sha256sum file.zip | cut -d' ' -f1)" = "$want" ] || { echo "download mismatch: $T"; exit 1; }
+
+            jq -j '.body // ""' <<< "$o" > body.md
+            if [ "$(jq '.draft' <<< "$o")" = false ]; then
+              p=$(jq -r '.published_at' <<< "$o"); d=$(TZ=Asia/Damascus date -d "$p" +%F)
+              if [ "$d" != "$(TZ=Asia/Damascus date +%F)" ]; then
+                IFS=- read -r y m day <<< "$d"
+                printf '\n\nنُشرت أول مرة في %d %s %d.\n' "$((10#$day))" "${MONTHS[$((10#$m))]}" "$y" >> body.md
+              fi
+            fi
+            id=$(jq -n --arg t "$T" --arg n "$(jq -r '.name' <<< "$o")" --rawfile b body.md '{tag_name:$t,target_commitish:"main",name:$n,body:$b,draft:true}' \
+              | gh api -X POST "repos/$R/releases" --input - --jq .id)
+            got=$(curl -fsS --retry 3 -X POST -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/zip' \
+              --data-binary @file.zip "https://uploads.github.com/repos/$R/releases/$id/assets?name=$name" | jq -r .digest)
+            [ "$got" = "$want" ] || { echo "upload mismatch: $T"; exit 1; }
+
+            gh api -X DELETE "repos/$R/releases/$(jq .id <<< "$o")"
+            publish "$id" "$T"
+            sleep 2
+          done
